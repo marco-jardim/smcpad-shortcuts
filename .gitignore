@@ -1,0 +1,12 @@
+# Local settings and runtime files
+*.cfg
+!smcpad.example.cfg
+*.cfg.tmp
+*.log
+*.log.*
+
+.venv/
+__pycache__/
+.pytest_cache/
+*.egg-info/
+dist/
