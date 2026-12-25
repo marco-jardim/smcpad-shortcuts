@@ -30,6 +30,7 @@ MUTEX = "Local\\smcpad-shortcuts"
 ALREADY_RUNNING = 10
 STUCK = 3
 CONNECT_TIMEOUT = 20
+SAFETY_CHECK = 30
 log = logging.getLogger("smcpad")
 overlay = Overlay()
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -272,7 +273,7 @@ class Watchdog(threading.Thread):
     def run(self):
         strikes = 0
         while True:
-            time.sleep(2)
+            time.sleep(5)
             if self.parent and not psutil.pid_exists(self.parent):
                 log.info("supervisor ended; exiting")
                 os._exit(0)
@@ -293,6 +294,35 @@ def make_handler(events, port=""):
     return on_message
 
 
+class Changes:
+    """Lets the connection loop sleep until Windows reports a device change."""
+
+    def __init__(self, beat):
+        self.beat = beat
+        self.loop = asyncio.get_running_loop()
+        self.event = asyncio.Event()
+        self.watcher = DeviceInformation.create_watcher_aqs_filter(
+            MidiInPort.get_device_selector())
+        self.watcher.add_added(self.notify)
+        self.watcher.add_removed(self.notify)
+        self.watcher.add_updated(self.notify)
+        self.watcher.start()
+
+    def notify(self, *_args):
+        self.loop.call_soon_threadsafe(self.event.set)
+
+    async def wait(self):
+        """Return after a change, or after SAFETY_CHECK in case one was missed."""
+        self.beat()
+        try:
+            await asyncio.wait_for(self.event.wait(), SAFETY_CHECK)
+            await asyncio.sleep(1)  # the inputs come and go in a burst
+        except TimeoutError:
+            pass
+        self.event.clear()
+        self.beat()
+
+
 async def limited(operation):
     return await asyncio.wait_for(operation, CONNECT_TIMEOUT)
 
@@ -308,7 +338,7 @@ async def find_inputs(name, bluetooth):
     return {key: label for key, label in inputs.items() if ("BLE" in key) == bluetooth}
 
 
-async def usb_loop(name, inputs, events, beat):
+async def usb_loop(name, inputs, events, changes):
     """Listen to the USB inputs until the cable is removed."""
     # The SMC-PAD sends everything on Master and repeats it on Private.
     has_master = any("Master" in label for label in inputs.values())
@@ -325,40 +355,43 @@ async def usb_loop(name, inputs, events, beat):
             prefix = "AUX" if has_master and "Master" not in label else ""
             port.add_message_received(make_handler(events, prefix))
             log.info("connected over USB: %s", label)
-        while ports and await find_inputs(name, bluetooth=False) == inputs:
-            beat()
-            await asyncio.sleep(2)
-        if ports:
-            log.info("USB disconnected")
+        if not ports:
+            await changes.wait()
+            return
+        while await find_inputs(name, bluetooth=False) == inputs:
+            await changes.wait()
+        log.info("USB disconnected")
     finally:
         for port in ports:
             port.close()
 
 
-async def bluetooth_loop(name, events, beat):
+async def bluetooth_loop(name, events, changes):
     """Listen over Bluetooth until the pad disconnects or a cable is connected."""
     inputs = await find_inputs(name, bluetooth=True)
     paired = await find_devices(
         BluetoothLEDevice.get_device_selector_from_pairing_state(True), name)
-    if not inputs or not paired:
-        return
-    device = await limited(BluetoothLEDevice.from_id_async(next(iter(paired))))
+    device = None
+    if inputs and paired:
+        device = await limited(BluetoothLEDevice.from_id_async(next(iter(paired))))
     if not device:
+        await changes.wait()
         return
     session = port = None
     try:
+        device.add_connection_status_changed(changes.notify)
         session = await limited(GattSession.from_device_id_async(device.bluetooth_device_id))
         session.maintain_connection = True
         port = await limited(MidiInPort.from_id_async(next(iter(inputs))))
         if not port or device.connection_status != BluetoothConnectionStatus.CONNECTED:
+            await changes.wait()  # the open session connects when the pad turns on
             return
         port.add_message_received(make_handler(events))
         log.info("connected over Bluetooth")
         while device.connection_status == BluetoothConnectionStatus.CONNECTED:
-            beat()
             if await find_inputs(name, bluetooth=False):
                 break
-            await asyncio.sleep(2)
+            await changes.wait()
         log.info("Bluetooth disconnected")
     finally:
         for resource in (port, session, device):
@@ -367,6 +400,7 @@ async def bluetooth_loop(name, events, beat):
 
 
 async def connect_forever(worker, beat):
+    changes = Changes(beat)
     last_error = None
     while True:
         beat()
@@ -374,15 +408,15 @@ async def connect_forever(worker, beat):
         try:
             inputs = await find_inputs(name, bluetooth=False)
             if inputs:
-                await usb_loop(name, inputs, worker.events, beat)
+                await usb_loop(name, inputs, worker.events, changes)
             else:
-                await bluetooth_loop(name, worker.events, beat)
+                await bluetooth_loop(name, worker.events, changes)
             last_error = None
         except Exception as error:
             if repr(error) != last_error:
                 log.exception("connection error; retrying")
             last_error = repr(error)
-        await asyncio.sleep(3)
+            await asyncio.sleep(10)
 
 
 def set_up_logging():

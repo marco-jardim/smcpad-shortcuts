@@ -109,7 +109,7 @@ Pads 17 to 32 and knobs 9 to 16 are the second bank.
 
 | Setting | Meaning |
 |---|---|
-| `device_name` | Text to look for in the device name |
+| `device_name` | Text to look for in the device name; run `stop` and `start` after changing it |
 | `language` | `auto`, `en` or `pt`, for the level bar and the mapping window |
 | `pad_banks` | First MIDI note of each pad bank |
 | `knob_banks` | First MIDI CC of each knob bank |
@@ -133,6 +133,8 @@ Run each one as `uv run smcpad <command>`.
 ## How it stays running
 
 A scheduled task starts a supervisor at sign-in. The supervisor starts the program and restarts it, usually within seconds, if it crashes. The program also ends itself when it hangs, so the supervisor can replace it. If the supervisor itself dies, the task starts it again within a minute.
+
+While idle it waits for Windows to report MIDI messages and device changes instead of polling for them. A few slow checks, seconds apart, remain as a safety net.
 
 It is not a Windows service because services run in a separate session, where they cannot press keys or show anything on your screen. For the same reason it starts when you sign in, not at the sign-in screen.
 

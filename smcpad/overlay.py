@@ -28,10 +28,17 @@ class Overlay(threading.Thread):
     def __init__(self):
         super().__init__(daemon=True)
         self.requests = queue.SimpleQueue()
+        self.ready = False
 
     def show(self, label, level=None, note=None):
         """level is 0..1, or None for a text-only message; note replaces the percentage."""
         self.requests.put((label, level, note))
+        if self.ready:
+            try:
+                self.root.event_generate("<<Show>>", when="tail")
+            except (RuntimeError, tk.TclError):
+                self.ready = False
+                logging.getLogger("smcpad").exception("overlay unavailable")
 
     def run(self):
         try:
@@ -60,15 +67,19 @@ class Overlay(threading.Thread):
             ctypes.c_void_p(self.hwnd), 33, ctypes.byref(corner), 4)
         self.position = (x, y)
         self.hide_job = None
-        self.poll()
+        self.root.bind("<<Show>>", self.refresh)
+        self.root.after(0, self.start_accepting)
 
-    def poll(self):
+    def start_accepting(self):
+        self.ready = True
+        self.refresh()
+
+    def refresh(self, _event=None):
         request = None
         while not self.requests.empty():
             request = self.requests.get()
         if request:
             self.draw(*request)
-        self.root.after(30, self.poll)
 
     def draw(self, label, level, note):
         canvas = self.canvas
